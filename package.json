@@ -1,6 +1,6 @@
 {
   "name": "ai-act-art50-guard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-dependency EU AI Act (Regulation (EU) 2024/1689 + Digital Omnibus (EU) 2026/1744) Art. 50 scanner & AI Register generator.",
   "type": "module",
   "main": "src/scan.mjs",
@@ -8,7 +8,7 @@
     "ai-act-guard": "./src/scan.mjs"
   },
   "scripts": {
-    "test": "node --test tests/scan.test.mjs",
+    "test": "node --test tests/*.test.mjs",
     "scan": "node src/scan.mjs"
   },
   "engines": {

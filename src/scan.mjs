@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AIActKit 2026 — EU AI Act Art. 50 Transparency Guard (v1.0.0)
+ * AIActKit 2026 — EU AI Act Art. 50 Transparency Guard (v1.1.0)
  * Zero-dependency Node 20/22+ scanner aligned with:
  *   - Regulation (EU) 2024/1689 (EU AI Act)
  *   - Digital Omnibus Regulation (EU) 2026/1744 (OJ L 2026-07-24, in force 2026-07-27)
@@ -12,9 +12,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_API_BASE,
+  emitPrAnnotations,
+  renderMonetizationSummaryBlock,
+  requestCertifiedAudit,
+} from "./regtech-pro.mjs";
 
 export const TOOL_NAME = "ai-act-art50-guard";
-export const TOOL_VERSION = "1.0.0";
+export const TOOL_VERSION = "1.1.0";
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -363,6 +369,9 @@ function parseConfig(argv, env) {
     csvOutput: env["INPUT_CSV-OUTPUT"] || env.INPUT_CSV_OUTPUT || "ai-register.csv",
     failOnMissing: (env["INPUT_FAIL-ON-MISSING-DISCLOSURE"] || env.INPUT_FAIL_ON_MISSING_DISCLOSURE || "false").toLowerCase() === "true",
     maxDepth: Number.parseInt(env["INPUT_MAX-DEPTH"] || env.INPUT_MAX_DEPTH || "4", 10) || 4,
+    apiKey: env["INPUT_API-KEY"] || env.INPUT_API_KEY || "",
+    sarifOutput: env["INPUT_SARIF-OUTPUT"] || env.INPUT_SARIF_OUTPUT || "regtech-audit.sarif",
+    apiEndpoint: env["INPUT_API-ENDPOINT"] || env.INPUT_API_ENDPOINT || DEFAULT_API_BASE,
     quiet: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -370,10 +379,13 @@ function parseConfig(argv, env) {
     if (a === "--target" && argv[i + 1]) cfg.target = argv[++i];
     else if (a === "--json" && argv[i + 1]) cfg.jsonOutput = argv[++i];
     else if (a === "--csv" && argv[i + 1]) cfg.csvOutput = argv[++i];
+    else if (a === "--api-key" && argv[i + 1]) cfg.apiKey = argv[++i];
+    else if (a === "--sarif" && argv[i + 1]) cfg.sarifOutput = argv[++i];
+    else if (a === "--api-endpoint" && argv[i + 1]) cfg.apiEndpoint = argv[++i];
     else if (a === "--fail-on-missing-disclosure") cfg.failOnMissing = true;
     else if (a === "--quiet") cfg.quiet = true;
     else if (a === "--help" || a === "-h") {
-      console.log(`AIActKit v${TOOL_VERSION} — EU AI Act Art. 50 Scanner & AI Register Generator\n\nUsage:\n  node src/scan.mjs [target] [--json ai-register.json] [--csv ai-register.csv] [--fail-on-missing-disclosure]`);
+      console.log(`AIActKit v${TOOL_VERSION} — EU AI Act Art. 50 Scanner & AI Register Generator\n\nUsage:\n  node src/scan.mjs [target] [--json ai-register.json] [--csv ai-register.csv] [--fail-on-missing-disclosure] [--api-key <key>] [--sarif regtech-audit.sarif]`);
       process.exit(0);
     } else if (!a.startsWith("-")) {
       cfg.target = a;
@@ -382,7 +394,57 @@ function parseConfig(argv, env) {
   return cfg;
 }
 
-export function runScan(cfg) {
+export function extractFindings(report) {
+  const findings = [];
+  if (report.summary && report.summary.art50Required && !report.summary.art50DisclosureFound) {
+    for (const sys of report.aiSystems || []) {
+      findings.push({
+        file: (sys.files && sys.files[0]) || "repository",
+        line: 1,
+        ruleId: `art50-missing-disclosure-${sys.id}`,
+        ref: sys.art50Scope || "EU AI Act Art. 50 (in force 2026-08-02)",
+        severity: sys.category === "chat-widget" ? "CRITICAL" : "HIGH",
+        message: `Detected ${sys.name} without EU AI Act Art. 50 transparency disclosure marker or AI_DISCLOSURE.md.`,
+      });
+    }
+  }
+  for (const hintFile of report.annexIIIHints || []) {
+    findings.push({
+      file: hintFile,
+      line: 1,
+      ruleId: "annex-iii-high-risk-watch",
+      ref: "EU AI Act Annex III (deferred to 2027-12-02 by Reg. (EU) 2026/1744)",
+      severity: "WARNING",
+      message: "Potential Annex III high-risk AI use-case keyword detected; review technical documentation obligations.",
+    });
+  }
+  return findings;
+}
+
+function writeGitHubIntegrationOutputs({ report, jsonPath, csvPath, markdown, auditSha256 = "", sarifPath = "" }) {
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown + "\n", "utf8");
+  }
+  if (process.env.GITHUB_OUTPUT) {
+    fs.appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      [
+        `json-path=${jsonPath}`,
+        `csv-path=${csvPath}`,
+        `ai-systems-count=${report.summary.aiSystemsCount}`,
+        `art50-required=${report.summary.art50Required}`,
+        `art50-disclosure-found=${report.summary.art50DisclosureFound}`,
+        `risk-tier=${report.summary.riskTier}`,
+        `readiness-score=${report.summary.readinessScore}`,
+        `audit-sha256=${auditSha256}`,
+        `sarif-path=${sarifPath}`,
+      ].join("\n") + "\n",
+      "utf8"
+    );
+  }
+}
+
+export function runScan(cfg, options = {}) {
   const rootDir = path.resolve(cfg.target);
   const baseDir = fs.statSync(rootDir).isDirectory() ? rootDir : path.dirname(rootDir);
   const paths = discoverTargetFiles(rootDir, cfg.maxDepth);
@@ -419,46 +481,84 @@ export function runScan(cfg) {
   fs.mkdirSync(path.dirname(csvPath), { recursive: true });
   fs.writeFileSync(csvPath, renderRegisterCsv(scanResult), "utf8");
 
-  const markdown = renderMarkdownSummary(report);
+  const findings = extractFindings(report);
+  const baseMarkdown = renderMarkdownSummary(report);
+  const markdown =
+    baseMarkdown +
+    "\n\n" +
+    renderMonetizationSummaryBlock({
+      actionSlug: TOOL_NAME,
+      findings,
+      certificate: null,
+      apiBase: cfg.apiEndpoint || DEFAULT_API_BASE,
+    });
 
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown + "\n", "utf8");
-  }
-  if (process.env.GITHUB_OUTPUT) {
-    fs.appendFileSync(
-      process.env.GITHUB_OUTPUT,
-      [
-        `json-path=${jsonPath}`,
-        `csv-path=${csvPath}`,
-        `ai-systems-count=${report.summary.aiSystemsCount}`,
-        `art50-required=${report.summary.art50Required}`,
-        `art50-disclosure-found=${report.summary.art50DisclosureFound}`,
-        `risk-tier=${report.summary.riskTier}`,
-        `readiness-score=${report.summary.readinessScore}`,
-      ].join("\n") + "\n",
-      "utf8"
-    );
+  if (!options.deferGitHubOutputs) {
+    writeGitHubIntegrationOutputs({ report, jsonPath, csvPath, markdown });
   }
 
-  return { report, markdown };
+  return { report, markdown, baseMarkdown, findings, jsonPath, csvPath };
+}
+
+export async function runScanWithCertification(cfg) {
+  const { report, baseMarkdown, findings, jsonPath, csvPath } = runScan(cfg, {
+    deferGitHubOutputs: true,
+  });
+
+  const certification = await requestCertifiedAudit({
+    actionSlug: TOOL_NAME,
+    toolVersion: TOOL_VERSION,
+    report,
+    findings,
+    apiKey: cfg.apiKey,
+    apiBase: cfg.apiEndpoint || DEFAULT_API_BASE,
+    sarifOutput: cfg.sarifOutput || "regtech-audit.sarif",
+    outputDir: path.dirname(jsonPath),
+    quiet: cfg.quiet,
+  });
+
+  emitPrAnnotations(TOOL_NAME, findings, certification.verified, {
+    apiBase: cfg.apiEndpoint || DEFAULT_API_BASE,
+    quiet: cfg.quiet,
+  });
+
+  const summaryBlock = renderMonetizationSummaryBlock({
+    actionSlug: TOOL_NAME,
+    findings,
+    certificate: certification.verified ? certification.certificate : null,
+    apiBase: cfg.apiEndpoint || DEFAULT_API_BASE,
+  });
+
+  const markdown = `${baseMarkdown}\n\n${summaryBlock}`;
+  writeGitHubIntegrationOutputs({
+    report,
+    jsonPath,
+    csvPath,
+    markdown,
+    auditSha256: certification.auditSha256 || "",
+    sarifPath: certification.sarifPath || "",
+  });
+
+  return { report, markdown, findings, certification };
 }
 
 const isMain =
   process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
 
 if (isMain) {
-  try {
-    const cfg = parseConfig(process.argv.slice(2), process.env);
-    const { report, markdown } = runScan(cfg);
-    if (!cfg.quiet) console.log(markdown);
-    if (cfg.failOnMissing && report.summary.art50Required && !report.summary.art50DisclosureFound) {
-      console.error(
-        `\n[AIActKit] FAIL: ${report.summary.aiSystemsCount} AI system(s) detected without an EU AI Act Art. 50 transparency notice.`
-      );
-      process.exit(1);
-    }
-  } catch (err) {
-    console.error(`[AIActKit] ERROR: ${err.message}`);
-    process.exit(2);
-  }
+  const cfg = parseConfig(process.argv.slice(2), process.env);
+  runScanWithCertification(cfg)
+    .then(({ report, markdown }) => {
+      if (!cfg.quiet) console.log(markdown);
+      if (cfg.failOnMissing && report.summary.art50Required && !report.summary.art50DisclosureFound) {
+        console.error(
+          `\n[AIActKit] FAIL: ${report.summary.aiSystemsCount} AI system(s) detected without an EU AI Act Art. 50 transparency notice.`
+        );
+        process.exit(1);
+      }
+    })
+    .catch((err) => {
+      console.error(`[AIActKit] ERROR: ${err.message}`);
+      process.exit(2);
+    });
 }
